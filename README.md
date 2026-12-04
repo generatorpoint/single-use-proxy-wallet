@@ -1,17 +1,21 @@
 # pq-sweep-prototype
 
 > [!WARNING]
-> **This is a proof of concept, not a product.** It is unaudited, uses deliberately
-> weakened toy cryptography (no WOTS+ bitmasks, no SPHINCS+ tweak randomization, a fixed
-> master seed, a 256-leaf tree), and has never been reviewed by anyone. **Do not use it,
-> or anything derived from it, to protect real funds.** It exists as a thought experiment:
-> a way to mechanically test whether a claimed security property actually holds.
+> **Proof of concept only.** Unaudited, toy cryptography, never reviewed. This is a thought
+> experiment, not a product. **Never use it, or anything derived from it, to protect real funds.**
 
 ## Purpose
 
-Ethereum accounts are secured by `secp256k1`, an elliptic-curve group whose security
-assumption is *not* believed to survive a sufficiently powerful quantum computer (Shor's
-algorithm). This creates two concrete, timing-distinct threats to any wallet:
+**The problem:** to use Ethereum, you have to show a piece of your wallet's secret
+that lets anyone do the math to get your public key. Today that is fine. But scientists
+expect future quantum computers to be able to do that math *for free* — so information you
+published in the past could become an open door later, and the time you have while sending
+a transaction could become long enough for a thief to act. This project is an experiment in
+building a wallet that publishes nothing a quantum computer can exploit.
+
+Formally: Ethereum accounts are secured by `secp256k1`, an elliptic-curve group whose
+security assumption is *not* believed to survive a sufficiently powerful quantum computer
+(Shor's algorithm). This creates two concrete, timing-distinct threats to any wallet:
 
 1. **Harvest now, decrypt later.** An EOA's public key is only revealed on-chain when it
    *sends*. An attacker can record every exposed public key today and crack them years
