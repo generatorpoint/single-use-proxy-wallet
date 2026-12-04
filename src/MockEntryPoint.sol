@@ -10,7 +10,7 @@ import {PQAccount} from "./PQAccount.sol";
 ///         secp256k1 transaction signatures are irrelevant to account security here.
 /// @dev No deposits, no aggregation, no gas charging, no reputation. Prototype only.
 contract MockEntryPoint {
-    mapping(address => uint256) public lastUsedNonce;
+    mapping(address => uint256) public nextNonce;
 
     /// @dev Binds EVERYTHING a front-runner might want to change: sender, nonce, calldata,
     ///      gas params, chain id, and this entry point's address.
@@ -34,8 +34,11 @@ contract MockEntryPoint {
         uint256 validationData = PQAccount(payable(op.sender)).validateUserOp(op, hash, 0);
         require(validationData == 0, "signature validation failed");
 
-        require(op.nonce + 1 > lastUsedNonce[op.sender], "replay");
-        lastUsedNonce[op.sender] = op.nonce + 1;
+        // Strictly sequential, as in ERC-4337. A retry reuses its op's nonce with a fresh leaf, so
+        // at most one of the two can land. It also stops reordering: since leaves can be skipped,
+        // landing a later op first would otherwise burn an earlier op's leaf and silently drop it.
+        require(op.nonce == nextNonce[op.sender], "bad nonce");
+        nextNonce[op.sender] = op.nonce + 1;
 
         (bool ok, bytes memory ret) = op.sender.call(op.callData);
         if (!ok) assembly { revert(add(ret, 32), mload(ret)) }

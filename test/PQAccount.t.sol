@@ -131,17 +131,50 @@ contract PQAccountTest is Test {
         address payable bob = payable(makeAddr("bob"));
         UserOperation.PackedUserOperation memory op = finalize(buildOp(0, bob, 0.1 ether, ""), 0);
         ep.handle(op);
-        vm.expectRevert(); // nonce replay guard AND dense-leaf guard both fire
+        vm.expectRevert(PQAccount.BadLeaf.selector); // leaf 0 < usedLeaves (the nonce guard would fire too)
         ep.handle(op);
     }
 
-    function test_leafSkip_fails() public {
-        // Valid Merkle proof, wrong leaf index: dense consumption requires leaf == usedLeaves.
+    function test_leafSkip_burnsSkippedLeaves() public {
+        // A signer may skip ahead (e.g. past leaves whose signatures went public without landing);
+        // everything skipped is burned and can never be used again.
         address payable bob = payable(makeAddr("bob"));
         UserOperation.PackedUserOperation memory op = buildOp(0, bob, 0.1 ether, "");
         op.signature = pqSign(0, opDigest(op), 5); // skipping leaves 0..4
-        vm.expectRevert(PQAccount.BadLeaf.selector);
         ep.handle(op);
+        assertEq(account.usedLeaves(), 6);
+
+        UserOperation.PackedUserOperation memory back = buildOp(1, bob, 0.1 ether, "");
+        back.signature = pqSign(0, opDigest(back), 3); // a burned leaf
+        vm.expectRevert(PQAccount.BadLeaf.selector);
+        ep.handle(back);
+    }
+
+    // ---- last leaf reserved for rotation (no lockout by exhaustion) ----
+
+    function test_lastLeaf_refusedForSpends() public {
+        address payable bob = payable(makeAddr("bob"));
+        UserOperation.PackedUserOperation memory op = buildOp(0, bob, 0.1 ether, "");
+        op.signature = pqSign(0, opDigest(op), PQSignature.LEAVES - 1);
+        vm.expectRevert(PQAccount.LeafReservedForRotation.selector);
+        ep.handle(op);
+    }
+
+    function test_lastLeaf_alwaysLeavesRotationPossible() public {
+        // Spend up to the last spendable leaf, then rotate out with the reserved one.
+        address payable bob = payable(makeAddr("bob"));
+        UserOperation.PackedUserOperation memory op = buildOp(0, bob, 0.1 ether, "");
+        op.signature = pqSign(0, opDigest(op), PQSignature.LEAVES - 2);
+        ep.handle(op);
+        assertEq(account.usedLeaves(), account.ROTATION_LEAF());
+
+        bytes32 root1 = pqRoot(1);
+        bytes32 rotaDigest = sha256(abi.encodePacked(
+            bytes4(0x524F5441), block.chainid, address(account), account.rotationEpoch(), root1
+        ));
+        account.rotateRoot(root1, pqSign(0, rotaDigest, account.ROTATION_LEAF()));
+        assertEq(account.merkleRoot(), root1);
+        assertEq(account.usedLeaves(), 0);
     }
 
     // ---- rotation: ERC-8403-style root swap signed by the old root ----
@@ -165,8 +198,9 @@ contract PQAccountTest is Test {
         vm.expectRevert(PQSignature.BadSignature.selector);
         ep.handle(stale);
 
-        // New spend under the new root works (leaf 0 of epoch 1 tree).
-        UserOperation.PackedUserOperation memory op = buildOp(1, bob, 0.1 ether, "");
+        // New spend under the new root works (leaf 0 of epoch 1 tree). Nonce 0: the stale op
+        // never landed, and nonces are strictly sequential.
+        UserOperation.PackedUserOperation memory op = buildOp(0, bob, 0.1 ether, "");
         op.signature = pqSign(1, opDigest(op), 0);
         ep.handle(op);
         assertEq(bob.balance, 0.1 ether);

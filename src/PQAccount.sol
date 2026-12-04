@@ -16,18 +16,27 @@ interface IEntryPointLike {
 ///       "key rotation" is bookkeeping (swap the Merkle root), not an asset migration.
 /// @dev Prototype simplifications (see README):
 ///      * MockEntryPoint trust model; no deposits/aggregator/gas economics.
-///      * Dense leaf consumption (leaf must equal usedLeaves) — turns wallet state-rollback
-///        bugs into reverts instead of key compromise. This is the on-chain reuse guard.
-///      * 256 signatures per root (HEIGHT=8) => rotation cadence is forced by design.
+///      * Monotonic leaf consumption: any leaf >= usedLeaves is accepted, and every leaf below
+///        the one used is burned. Old leaves are refused, so a stale signer gets a revert. And a
+///        signer can always move past a leaf whose signature went public without landing (failed,
+///        dropped or fee-bumped op) instead of signing with it again. A second signature from
+///        one Winternitz key is what enables forgery; skipping a key costs nothing. The other
+///        half of the rule is off-chain: never sign twice with a leaf (scripts/demo_state_safety.mjs).
+///      * 256 signatures per root (HEIGHT=8) => rotation cadence is forced by design. The last
+///        leaf is reserved for rotateRoot, so spending can never exhaust a tree into a lockout.
 contract PQAccount {
     address public immutable entryPoint;
-    bytes32 public merkleRoot;      // THE public key. Public, and safe to be. 
-    uint32 public usedLeaves;       // signatures consumed under the current root (also = next leaf)
+    bytes32 public merkleRoot;      // THE public key. Public, and safe to be.
+    uint32 public usedLeaves;       // lowest leaf still accepted; every leaf below it is spent or burned
     uint256 public rotationEpoch;   // monotonic rotation counter, bound into rotation digests
+
+    /// @notice Spends may never use this leaf; only rotateRoot may.
+    uint32 public constant ROTATION_LEAF = uint32(PQSignature.LEAVES - 1);
 
     event RootRotated(bytes32 indexed oldRoot, bytes32 indexed newRoot, uint256 epoch);
     error NotEntryPoint();
     error BadLeaf();
+    error LeafReservedForRotation();
     error CallFailed(bytes ret);
 
     constructor(address entryPoint_, bytes32 root_) {
@@ -52,8 +61,9 @@ contract PQAccount {
         bytes32 digest = sha256(abi.encodePacked(bytes4(0x55504F50), userOpHash)); // "UPOP"
 
         uint32 leaf = PQSignature.verify(merkleRoot, digest, op.signature);
-        if (leaf != usedLeaves) revert BadLeaf(); // dense, strictly sequential consumption
-        usedLeaves = leaf + 1;
+        if (leaf == ROTATION_LEAF) revert LeafReservedForRotation();
+        if (leaf < usedLeaves) revert BadLeaf(); // monotonic: gaps allowed, never backwards
+        usedLeaves = leaf + 1;                   // burns every skipped leaf
 
         return 0; // SIG_VALIDATION_SUCCESS
     }
@@ -76,7 +86,7 @@ contract PQAccount {
             newRoot
         ));
         uint32 leaf = PQSignature.verify(merkleRoot, digest, sig);
-        if (leaf != usedLeaves) revert BadLeaf();
+        if (leaf < usedLeaves) revert BadLeaf(); // may use ROTATION_LEAF; the whole tree retires here
 
         emit RootRotated(merkleRoot, newRoot, rotationEpoch);
         merkleRoot = newRoot;

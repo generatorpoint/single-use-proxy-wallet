@@ -50,17 +50,18 @@ src/
                          selfdestructs. The only secp256k1 exposure ever, on an empty wallet.
 scripts/
 ├── signer.mjs           stateless-signing lib (mirror of the Solidity verifier, KAT'd)
-└── demo_state_safety.mjs  write-ahead journal refuses one-time-leaf double-use
+└── demo_state_safety.mjs  fresh leaf for every signature (retries and fee bumps too),
+                           burned in a crash-safe journal before signing
 test/
-├── PQAccount.t.sol      lifecycle, digest completeness, gas reality
+├── PQAccount.t.sol      lifecycle, digest completeness, leaf rules, gas reality
 └── Attacks.t.sol        the mempool race with a "quantum front-runner", cross-context
-                         forgery, stale-restore reuse, bootstrap abuse
+                         forgery, stale-restore reuse, retry/fee-bump reuse, bootstrap abuse
 ```
 
 ## Run
 
 ```bash
-./script/test.sh                        # 15 tests (sandboxed HOME; see note below)
+./script/test.sh                        # 21 tests (sandboxed HOME; see note below)
 node scripts/signer.mjs selftest        # JS sign/verify round-trips
 node scripts/demo_state_safety.mjs      # one-time-key discipline demo
 ```
@@ -75,9 +76,10 @@ test. `script/test.sh` runs forge with a sandboxed `HOME`; use it, or remove the
 | Harvest-now on resting funds | Authority is a Merkle root; root is public and *safe to be* — no algebraic trapdoor to invert | architecture |
 | 12s mempool race / real-time key recovery | Signature reveals only forward-walkable hash-chain values; tampering recipient/nonce/gas/sender changes the signed digest; re-forging needs SHA-256 preimages | `test_attack_mempoolRace_withQuantumFrontRunner`, `test_tamper*`, `test_crossAccountReplay_fails` |
 | Cross-context forgery (spend sig reused to rotate root) | Domain separators `UPOP` vs `ROTA`, chainid+account+epoch bound into rotation digests | `test_attack_spendSignatureReplayedAsRootRotation` |
-| Wallet restore/replay leaking a one-time key | On-chain dense leaf consumption (`leaf == usedLeaves` ⇒ revert, not drain) + off-chain write-ahead journal (refuse before signing) | `test_attack_staleWalletRestore_hitsOnChainGuard`, `test_leafSkip_fails`, `demo_state_safety.mjs` |
+| Wallet restore/replay leaking a one-time key | On-chain monotonic leaf consumption (`leaf < usedLeaves` ⇒ revert, not drain; skipped leaves are burned) + off-chain journal that burns each leaf before signing and skips ahead after a restore | `test_attack_staleWalletRestore_hitsOnChainGuard`, `test_leafSkip_burnsSkippedLeaves`, `demo_state_safety.mjs` |
+| Retry or fee bump forcing a one-time key to sign twice | A failed, dropped or fee-bumped op's signature is public, so its leaf never signs again: the retry keeps the nonce and takes a fresh leaf. Sequential nonces let only one version land and stop reordering | `test_attack_failedOpRetry_usesFreshLeaf`, `test_attack_feeBump_*`, `test_attack_reorderPipelinedOps_rejected` |
 | The proxy being a honeypot | No proxy holds value; funds live only in the user's own account. The bridge is owner-only, single-use (CREATE2 collision on re-run), and drained | `test_attack_bootstrapSweep_accessControlAndBurn` |
-| Signature exhaustion per root | 256 sigs/root (H=8): rotation cadence is *forced by design*, ERC-8403-style swap signed by the old root | `test_rotateRoot_thenOldSigsDeadNewSigsLive` |
+| Signature exhaustion per root | 256 sigs/root (H=8): rotation cadence is *forced by design*, ERC-8403-style swap signed by the old root. The last leaf is reserved for rotation, so spending can't lock the account | `test_rotateRoot_thenOldSigsDeadNewSigsLive`, `test_lastLeaf_*` |
 
 ## Honest numbers & limitations
 
@@ -92,6 +94,7 @@ test. `script/test.sh` runs forge with a sandboxed `HOME`; use it, or remove the
 - **selfdestruct under EIP-6780 drains, doesn't erase** — the invariant that matters is
   "the bridge can never hold value again" (second `bootstrap()` collides on the CREATE2
   address), which is what the test asserts.
-- **Not tested here** (next steps): rotation mid-flight ordering, recovery paths (must be
+- **Not tested here** (next steps): multi-device signing (devices need disjoint leaf ranges),
+  enforcing the restore margin (a cap on pending signatures), rotation mid-flight ordering, recovery paths (must be
   PQ-signed too — a secp256k1 guardianship escape hatch re-imports the whole threat model),
   real SPHINCS+ parameter sets against reference KATs, ERC-4337 v0.7 bundler integration.
