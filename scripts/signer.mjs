@@ -1,10 +1,11 @@
 // scripts/signer.mjs — off-chain hash-based signer for the PQ prototype.
 //
 // Mirrors src/PQSignature.sol exactly (SHA-256 domain separators, chain layout, checksum).
-// Signing is a PURE function here (epoch, digest, leaf). The on-chain account enforces dense
-// leaf consumption (leaf == usedLeaves), so a signer that misbehaves gets a revert, not a
-// drain. Consumption discipline with crash-safety is demonstrated separately in
-// scripts/demo_state_safety.mjs (write-ahead journal).
+// Signing is a PURE function here (epoch, digest, leaf) and does no bookkeeping: signing two
+// different digests with one leaf leaks that one-time key. The account refuses leaves below
+// usedLeaves; the other half (a fresh leaf for every signature, retries and fee bumps
+// included, burned in a crash-safe journal before signing) is the wallet's job, shown in
+// scripts/demo_state_safety.mjs.
 //
 // CLI:
 //   node signer.mjs root <epoch>                    -> 0x<root>

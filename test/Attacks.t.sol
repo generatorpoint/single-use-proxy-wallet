@@ -90,7 +90,7 @@ contract AttacksTest is Test {
 
 
     /// ATTACK 3 — restore/rollback. User restores a stale phone: signer state is behind.
-    /// On-chain guard: dense leaf consumption. The stale leaf was already spent => revert.
+    /// On-chain guard: monotonic leaf consumption. The stale leaf was already spent => revert.
     /// (Off-chain twin: scripts/demo_state_safety.mjs refuses double-use BEFORE signing.)
     function test_attack_staleWalletRestore_hitsOnChainGuard() public {
         address payable bob = payable(makeAddr("bob"));
@@ -155,5 +155,89 @@ contract AttacksTest is Test {
         sweep.bootstrap(root0, payable(alice), tokens);
 
         console2.log("bootstrap: funds now in PQ account; the only secp256k1 exposure is a drained, abandoned EOA");
+    }
+
+    /// ATTACK 5 — forced one-time-key reuse after a failed op. The failed op's signature is
+    /// public, so its leaf must never sign again: two signatures from one Winternitz key let
+    /// anyone forge a third with modest classical compute. The old rule (leaf == usedLeaves)
+    /// left only two choices: re-sign the exposed leaf, or be stuck forever. Monotonic
+    /// consumption lets the retry take a fresh leaf.
+    function test_attack_failedOpRetry_usesFreshLeaf() public {
+        address payable bob = payable(makeAddr("bob"));
+
+        UserOperation.PackedUserOperation memory failed = buildOp(0, bob, 5 ether); // > balance
+        failed.signature = pqSign(0, opDigest(failed), 0);
+        vm.expectRevert();
+        ep.handle(failed);
+        assertEq(account.usedLeaves(), 0); // leaf 0 not consumed on chain, but its signature is public
+
+        UserOperation.PackedUserOperation memory retry = buildOp(0, bob, 0.5 ether);
+        retry.signature = pqSign(0, opDigest(retry), 1); // fresh leaf; leaf 0 never signs again
+        ep.handle(retry);
+        assertEq(bob.balance, 0.5 ether);
+        assertEq(account.usedLeaves(), 2); // leaf 0 burned
+
+        // Stand-in for a forgery at the exposed leaf: dead once the retry lands.
+        UserOperation.PackedUserOperation memory forged = buildOp(1, payable(makeAddr("attacker")), 0.5 ether);
+        forged.signature = pqSign(0, opDigest(forged), 0);
+        vm.expectRevert(PQAccount.BadLeaf.selector);
+        ep.handle(forged);
+    }
+
+    /// ATTACK 6 — fee bump. Raising the fee means re-signing (gas fields are in the digest).
+    /// The bump keeps the nonce and takes a fresh leaf, so both versions can sit in the
+    /// mempool at once without any key signing twice, and at most one of them can land.
+    function _feeBumpPair(address to)
+        internal
+        returns (UserOperation.PackedUserOperation memory original, UserOperation.PackedUserOperation memory bumped)
+    {
+        original = buildOp(0, to, 0.5 ether);
+        original.signature = pqSign(0, opDigest(original), 0);
+
+        bumped = buildOp(0, to, 0.5 ether); // same nonce
+        bumped.gasFees = bytes32(abi.encodePacked(uint128(3 gwei), uint128(3 gwei)));
+        bumped.signature = pqSign(0, opDigest(bumped), 1); // fresh leaf
+    }
+
+    function test_attack_feeBump_originalLandsFirst_bumpRejected() public {
+        address payable bob = payable(makeAddr("bob"));
+        (UserOperation.PackedUserOperation memory original, UserOperation.PackedUserOperation memory bumped) =
+            _feeBumpPair(bob);
+
+        ep.handle(original);
+        vm.expectRevert(bytes("bad nonce"));
+        ep.handle(bumped);
+        assertEq(bob.balance, 0.5 ether, "paid exactly once");
+    }
+
+    function test_attack_feeBump_bumpLandsFirst_originalRejected() public {
+        address payable bob = payable(makeAddr("bob"));
+        (UserOperation.PackedUserOperation memory original, UserOperation.PackedUserOperation memory bumped) =
+            _feeBumpPair(bob);
+
+        ep.handle(bumped);
+        vm.expectRevert(PQAccount.BadLeaf.selector);
+        ep.handle(original);
+        assertEq(bob.balance, 0.5 ether, "paid exactly once");
+    }
+
+    /// ATTACK 7 — reordering pipelined ops. Because leaves can be skipped, landing a later op
+    /// first would burn an earlier op's leaf and silently drop it. Sequential nonces prevent that.
+    function test_attack_reorderPipelinedOps_rejected() public {
+        address payable bob = payable(makeAddr("bob"));
+        address payable carol = payable(makeAddr("carol"));
+
+        UserOperation.PackedUserOperation memory first = buildOp(0, bob, 0.1 ether);
+        first.signature = pqSign(0, opDigest(first), 0);
+        UserOperation.PackedUserOperation memory second = buildOp(1, carol, 0.1 ether);
+        second.signature = pqSign(0, opDigest(second), 1);
+
+        vm.expectRevert(bytes("bad nonce"));
+        ep.handle(second);
+
+        ep.handle(first);
+        ep.handle(second);
+        assertEq(bob.balance, 0.1 ether);
+        assertEq(carol.balance, 0.1 ether);
     }
 }
