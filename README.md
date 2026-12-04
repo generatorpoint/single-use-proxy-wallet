@@ -1,8 +1,38 @@
 # pq-sweep-prototype
 
-Prototype of the memo's target architecture — **persistent smart account + hash-based
-(post-quantum) signatures + Merkle-root key rotation** — with the original
-**single-use proxy-sweep idea demoted to its correct role: a one-time bootstrap on-ramp**.
+> [!WARNING]
+> **This is a proof of concept, not a product.** It is unaudited, uses deliberately
+> weakened toy cryptography (no WOTS+ bitmasks, no SPHINCS+ tweak randomization, a fixed
+> master seed, a 256-leaf tree), and has never been reviewed by anyone. **Do not use it,
+> or anything derived from it, to protect real funds.** It exists as a thought experiment:
+> a way to mechanically test whether a claimed security property actually holds.
+
+## Purpose
+
+Ethereum accounts are secured by `secp256k1`, an elliptic-curve group whose security
+assumption is *not* believed to survive a sufficiently powerful quantum computer (Shor's
+algorithm). This creates two concrete, timing-distinct threats to any wallet:
+
+1. **Harvest now, decrypt later.** An EOA's public key is only revealed on-chain when it
+   *sends*. An attacker can record every exposed public key today and crack them years
+   later, once a quantum computer exists — draining funds that were resting safely in the
+   meantime. Resting funds behind a never-spent address are hidden behind a hash and are
+   safe; funds behind any address that has ever transacted are pre-compromised.
+2. **The 12-second race.** A *fast* attacker (quantum or otherwise) can recover a public
+   key from a signature sitting in the mempool and front-run the sender with a forged
+   transaction, all inside one block interval. This hits every ECDSA send, no matter how
+   clean the wallet's history.
+
+This prototype explores the answer from the accompanying memo: stop trying to *hide* leaky
+keys and instead use keys that have nothing to leak. A persistent smart account authorizes
+every spend with a **hash-based signature** — built only from one-way SHA-256 hashes, which
+quantum computers cannot invert algebraically. Revealing a signature reveals nothing about
+the signing secret, which eliminates the mempool race; the public key is a 32-byte Merkle
+root that is safe to keep public, which eliminates the exposure the original
+single-use-EOA-sweeping idea was invented to manage. The original sweeping idea survives
+here in its demoted role: a one-time bootstrap ceremony (`BootstrapSweep.sol`) that moves
+funds from the legacy ECDSA world into the post-quantum account and abandons the old
+address, emptied, forever.
 
 The deliverable is not "SPHINCS in Solidity"; it is the **attack simulations**: mechanical
 attempts at the races the memo claims are eliminated, shown failing.
@@ -61,14 +91,3 @@ test. `script/test.sh` runs forge with a sandboxed `HOME`; use it, or remove the
 - **Not tested here** (next steps): rotation mid-flight ordering, recovery paths (must be
   PQ-signed too — a secp256k1 guardianship escape hatch re-imports the whole threat model),
   real SPHINCS+ parameter sets against reference KATs, ERC-4337 v0.7 bundler integration.
-
-## Design decision, in one paragraph
-
-The original proposal ("rotate the *address* on every spend") and this architecture
-("rotate the *key material* under a fixed address") are the same policy at two layers:
-*exposure must never outlive the transaction that creates it*. With secp256k1 the policy can
-only be applied at the address layer, and it fails in-flight (the signature leaks the
-trapdoor). With hash-based signatures the policy is intrinsic to the signature itself —
-every signature consumes throwaway one-time keys — so the address rotation becomes
-redundant. It survives only as the bootstrap ceremony: one virgin EOA, one exposure, swept
-into a PQ account, abandoned empty forever.
